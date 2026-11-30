@@ -42,10 +42,10 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.platform.target }}
           args: --release --out dist --interpreter '3.10 3.11 3.12 3.13 3.14'
           sccache: 'true'
-          container: messense/manylinux2014-cross:x86_64
+          container: messense/manylinux2014-cross:${{ matrix.platform.target }}
           docker-options: |
             -e LIBOPUS_STATIC=1
             -e OPUS_STATIC=1
