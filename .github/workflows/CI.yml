@@ -60,6 +60,8 @@ jobs:
 
   windows:
     runs-on: ${{ matrix.platform.runner }}
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     strategy:
       matrix:
         platform:
@@ -73,6 +75,8 @@ jobs:
         with:
           python-version: 3.x
           architecture: ${{ matrix.platform.target }}
+      - name: Install CMake
+        run: pip install 'cmake>=4.2'
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
