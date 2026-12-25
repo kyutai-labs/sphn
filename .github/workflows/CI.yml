@@ -32,8 +32,11 @@ jobs:
         platform:
           - runner: ubuntu-22.04
             target: x86_64
+            container: messense/manylinux2014-cross:x86_64
+          # GCC 4.8 in the manylinux2014 aarch64 image can't compile opus' NEON code.
           - runner: ubuntu-22.04
             target: aarch64
+            container: messense/manylinux_2_28-cross:aarch64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -45,7 +48,7 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --interpreter '3.10 3.11 3.12 3.13 3.14 3.15'
           sccache: 'true'
-          container: messense/manylinux2014-cross:${{ matrix.platform.target }}
+          container: ${{ matrix.platform.container }}
           docker-options: |
             -e LIBOPUS_STATIC=1
             -e OPUS_STATIC=1
