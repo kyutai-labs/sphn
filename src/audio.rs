@@ -76,6 +76,69 @@ impl IntoTime for f64 {
     }
 }
 
+fn wav_clamped_n_frames(path: &std::path::Path, channels: usize, n_frames: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if channels == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut block_align: Option<u64> = None;
+    let mut chunk_header = [0u8; 8];
+    while file.read_exact(&mut chunk_header).is_ok() {
+        let chunk_id = &chunk_header[0..4];
+        let chunk_size = u32::from_le_bytes([
+            chunk_header[4],
+            chunk_header[5],
+            chunk_header[6],
+            chunk_header[7],
+        ]) as u64;
+        if chunk_id == b"fmt " {
+            let mut fmt_buf = [0u8; 16];
+            if chunk_size >= 16 && file.read_exact(&mut fmt_buf).is_ok() {
+                let align = u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]) as u64;
+                if align > 0 {
+                    block_align = Some(align);
+                } else {
+                    let bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]) as u64;
+                    if bits_per_sample > 0 {
+                        block_align = Some((bits_per_sample / 8).saturating_mul(channels as u64));
+                    }
+                }
+                let remaining = chunk_size - 16;
+                let padded = remaining + (chunk_size & 1);
+                file.seek(SeekFrom::Current(padded as i64)).ok()?;
+            } else {
+                let padded = chunk_size + (chunk_size & 1);
+                file.seek(SeekFrom::Current(padded as i64)).ok()?;
+            }
+        } else if chunk_id == b"data" {
+            let data_start = file.stream_position().ok()?;
+            let actual_data_bytes = file_len.saturating_sub(data_start);
+            if chunk_size > actual_data_bytes {
+                let align = block_align?;
+                if align > 0 {
+                    let clamped_frames = actual_data_bytes / align;
+                    return Some(n_frames.min(clamped_frames));
+                }
+            }
+            return None;
+        } else {
+            let padded = chunk_size + (chunk_size & 1);
+            file.seek(SeekFrom::Current(padded as i64)).ok()?;
+        }
+    }
+    None
+}
+
 impl FileReader {
     pub fn new<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
@@ -104,9 +167,6 @@ impl FileReader {
             .context("no useable codec")?;
         let time_base = track.codec_params.time_base.context("no time-base")?;
         let sample_rate = track.codec_params.sample_rate.context("no sample-rate")?;
-        let n_frames = track.codec_params.n_frames.context("no n-frames")?;
-        let start_ts = track.codec_params.start_ts;
-        let duration = time_base.calc_time(n_frames);
         let channels = match track.codec_params.channels {
             Some(c) => c.count(),
             None => match track.codec_params.channel_layout {
@@ -116,6 +176,10 @@ impl FileReader {
                 Some(l) => anyhow::bail!("unsupported layout {l:?}"),
             },
         };
+        let n_frames = track.codec_params.n_frames.context("no n-frames")?;
+        let n_frames = wav_clamped_n_frames(path, channels, n_frames).unwrap_or(n_frames);
+        let start_ts = track.codec_params.start_ts;
+        let duration = time_base.calc_time(n_frames);
 
         // Use the default options for the decoder.
         let dec_opts: DecoderOptions = Default::default();
@@ -319,4 +383,62 @@ pub fn resample2(
             Ok::<_, anyhow::Error>(data)
         })
         .collect::<Result<Vec<_>, _>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_test_wav(
+        path: &std::path::Path,
+        sample_rate: u32,
+        channels: u16,
+        actual_frames: usize,
+        header_riff_size: Option<u32>,
+        header_data_size: Option<u32>,
+    ) {
+        let mut buf = Vec::new();
+        let samples = vec![0i16; actual_frames * channels as usize];
+        crate::wav::write_multi(&mut buf, &samples, channels, sample_rate).unwrap();
+        if let Some(riff_size) = header_riff_size {
+            buf[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        }
+        if let Some(data_size) = header_data_size {
+            buf[40..44].copy_from_slice(&data_size.to_le_bytes());
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&buf).unwrap();
+    }
+
+    #[test]
+    fn wav_duration_with_u32_max_data_size() {
+        let path = std::env::temp_dir().join("sphn_test_u32_max.wav");
+        write_test_wav(&path, 24000, 1, 24000 * 3, Some(u32::MAX), Some(u32::MAX));
+        let reader = FileReader::new(&path).unwrap();
+        let dur = reader.duration_sec();
+        let _ = std::fs::remove_file(&path);
+        assert!((dur - 3.0).abs() < 1e-6, "expected 3.0s, got {dur}");
+    }
+
+    #[test]
+    fn wav_duration_normal_file() {
+        let path = std::env::temp_dir().join("sphn_test_normal.wav");
+        write_test_wav(&path, 24000, 1, 24000, None, None);
+        let reader = FileReader::new(&path).unwrap();
+        let dur = reader.duration_sec();
+        let _ = std::fs::remove_file(&path);
+        assert!((dur - 1.0).abs() < 1e-6, "expected 1.0s, got {dur}");
+    }
+
+    #[test]
+    fn wav_duration_truncated_data_chunk() {
+        let path = std::env::temp_dir().join("sphn_test_truncated.wav");
+        let data_size = 24000 * 10 * 4;
+        write_test_wav(&path, 24000, 2, 12000, Some(data_size + 36), Some(data_size));
+        let reader = FileReader::new(&path).unwrap();
+        let dur = reader.duration_sec();
+        let _ = std::fs::remove_file(&path);
+        assert!((dur - 0.5).abs() < 1e-6, "expected 0.5s, got {dur}");
+    }
 }
